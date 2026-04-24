@@ -1,10 +1,11 @@
 # jataizinho-bsd / `jtzobsd` — Spec-Driven Implementation File
 
-Version: 1.0.0  
+Version: 1.1.0  
 Target OS: NetBSD 10.1  
 Final executable command: `jtzobsd`  
 Implementation language: pure `tcsh` 6.24 syntax  
 Execution model: self-contained executable, root-run, zero-interaction, autonomous desktop bootstrapper  
+Required CLI operands: `<target_user>` and `<keyboard_layout>` on every operational invocation  
 Desktop policy: Sawfish + XDM only  
 Primary output: machine-readable JSON report describing actions, modifications, validation, warnings, and final status
 
@@ -18,12 +19,12 @@ Primary output: machine-readable JSON report describing actions, modifications, 
 - XDM as the display manager.
 - Sawfish as the window manager.
 - pkgsrc binary packages through `pkgin` where available, with `pkg_add` bootstrap fallback.
-- Deterministic file generation under `/etc`, `/usr/pkg`, `/root`, and created desktop-user homes.
+- Deterministic file generation under `/etc`, `/usr/pkg`, `/root`, and target-user home.
 - Zero interactive prompts.
 - Fault-tolerant installation and validation.
 - JSON-only final result output on stdout.
 
-The script must not require shell interaction, text editors, manual package selection, manual `Xorg -configure`, manual user edits, or post-install instructions to make the desktop autonomous.
+The script must not require shell interaction, text editors, manual package selection, manual `Xorg -configure`, manual user edits, or post-install instructions to make the desktop autonomous. The only user-supplied runtime inputs are the two mandatory CLI operands: target user and keyboard layout.
 
 ---
 
@@ -38,6 +39,7 @@ The script must not require shell interaction, text editors, manual package sele
 | OS | NetBSD 10.1 only; unsupported versions must be detected and reported. |
 | Desktop | Sawfish + XDM only. No LightDM, SLiM, GDM, SDDM, LXDM, GNOME session, KDE session, XFCE session, or Wayland session. |
 | Interactivity | No `read`, no prompts, no blocking confirmation flows. |
+| CLI operands | Every operational run must include exactly one target user and exactly one keyboard layout as positional CLI arguments. |
 | Output | Final stdout must be JSON. Human progress logs must go to stderr or a log file. |
 | Safety | Must back up every modified existing config file before modifying it. |
 | Idempotency | Re-running must converge without duplicating config lines. |
@@ -70,33 +72,98 @@ The implementation must encode these assumptions as checks, not blind assumption
 
 ## 3. Invocation Contract
 
-### 3.1 Command forms
+### 3.1 Mandatory operands
+
+`jtzobsd` has two required positional operands for every operational mode:
+
+```text
+jtzobsd <target_user> <keyboard_layout> [options]
+```
+
+| Operand | Required | Meaning | Validation |
+|---|---:|---|---|
+| `<target_user>` | yes | Existing local NetBSD account that will receive the Sawfish/XDM desktop session. | Must match a safe local username pattern, exist in `/etc/passwd`, have a real home directory, and not use a disabled login shell. |
+| `<keyboard_layout>` | yes | XKB layout code to write into Xorg keyboard configuration. | Must match a conservative XKB layout token pattern such as `us`, `br`, `latam`, `de`, `fr`, or a comma-separated XKB list such as `us,br`; no shell metacharacters. |
+
+The script must never infer, prompt for, or silently default either operand. Missing, empty, malformed, or extra positional operands are fatal argument errors.
+
+The target user is the only non-root desktop user configured. Root may receive emergency/session diagnostics only when explicitly needed by implementation internals, but `session_autonomous=true` must be based on the configured target user.
+
+### 3.2 Command forms
+
+Valid operational forms:
 
 ```sh
-jtzobsd
-jtzobsd --dry-run
-jtzobsd --validate-only
-jtzobsd --json-pretty
-jtzobsd --force
-jtzobsd --no-reboot-hint
+jtzobsd <target_user> <keyboard_layout>
+jtzobsd <target_user> <keyboard_layout> --dry-run
+jtzobsd <target_user> <keyboard_layout> --validate-only
+jtzobsd <target_user> <keyboard_layout> --json-pretty
+jtzobsd <target_user> <keyboard_layout> --force
+jtzobsd <target_user> <keyboard_layout> --no-reboot-hint
+```
+
+Metadata forms are intentionally argument-free and must not modify the system:
+
+```sh
 jtzobsd --help
 jtzobsd --version
 ```
 
-### 3.2 Option behavior
+`--help` and `--version` are the only allowed invocations without both operands. They exist solely to let operators discover the mandatory syntax and must return JSON.
+
+### 3.3 Option behavior
 
 | Option | Behavior |
 |---|---|
-| none | Full autonomous setup and validation. |
-| `--dry-run` | Detect system, plan actions, do not modify files, do not install packages, still emit JSON. |
-| `--validate-only` | Run all validation probes without modifying state. |
+| none | Full autonomous setup and validation for `<target_user>` with `<keyboard_layout>`. |
+| `--dry-run` | Validate operands, detect system, plan actions, do not modify files, do not install packages, still emit JSON. |
+| `--validate-only` | Validate the current desktop state for `<target_user>` and `<keyboard_layout>` without modifying state. |
 | `--json-pretty` | Pretty-print final JSON if possible using available formatter; otherwise compact JSON. |
-| `--force` | Reapply managed files even if they already exist. Must still back up changed existing files. |
+| `--force` | Reapply managed files for the same target user/layout even if they already exist. Must still back up changed existing files. |
 | `--no-reboot-hint` | Do not mark reboot as recommended unless strictly required. |
-| `--help` | Print help JSON object and exit 0. |
-| `--version` | Print version JSON object and exit 0. |
+| `--help` | Print help JSON object and exit 0; no operands required. |
+| `--version` | Print version JSON object and exit 0; no operands required. |
 
-### 3.3 Exit codes
+### 3.4 Positional and option parsing rules
+
+The parser must support options before or after operands, but the normalized interpretation must contain exactly two operands. Examples:
+
+```sh
+jtzobsd raad br --json-pretty
+jtzobsd --dry-run raad us
+jtzobsd --validate-only raad us,br
+```
+
+Invalid examples:
+
+```sh
+jtzobsd
+jtzobsd raad
+jtzobsd br
+jtzobsd raad br extra
+jtzobsd --dry-run
+jtzobsd raad 'us;rm -rf /'
+```
+
+Invalid invocations must emit JSON with `mode="argument_error"`, `status="failed"`, and `exit_code=8`, unless JSON generation itself fails.
+
+### 3.5 Operand normalization
+
+Target user normalization:
+
+- Preserve the exact provided username after validation.
+- Accept only usernames matching `^[A-Za-z_][A-Za-z0-9_-]*[$]?$` or stricter NetBSD-compatible local policy.
+- Reject usernames containing `/`, whitespace, quotes, colons, semicolons, backticks, dollar expansion syntax, control characters, or path traversal.
+- Resolve user details exclusively through `/etc/passwd` or `getent passwd` when available.
+
+Keyboard layout normalization:
+
+- Preserve lower/upper case only if XKB supports it; otherwise lowercase before writing.
+- Accept only tokens matching `^[A-Za-z][A-Za-z0-9_-]*$`, optionally comma-separated with no spaces.
+- Reject values containing shell metacharacters, quotes, slashes, path traversal, whitespace, or control characters.
+- Do not check only against a hard-coded country list; XKB layouts vary. Instead validate syntax, write safely, and verify using generated Xorg config and runtime/static probes.
+
+### 3.6 Exit codes
 
 | Code | Meaning |
 |---:|---|
@@ -108,10 +175,9 @@ jtzobsd --version
 | 5 | X11/XDM/Sawfish validation failure. |
 | 6 | JSON report generation failure. |
 | 7 | Validate-only detected an invalid or incomplete desktop state. |
+| 8 | Invalid, missing, or ambiguous CLI operands/options. |
 
 Even on nonzero exit, stdout must contain valid JSON unless JSON generation itself failed. If JSON generation fails, stderr must contain a minimal diagnostic.
-
----
 
 ## 4. Managed State
 
@@ -133,15 +199,17 @@ The script must create these directories when missing:
 /root/.sawfish
 ```
 
-For each non-system desktop user created or discovered, it must ensure:
+For the mandatory target user only, it must ensure:
 
 ```text
-$HOME/.xsession
-$HOME/.xinitrc
-$HOME/.sawfish/rc
-$HOME/.Xresources
-$HOME/.config/jtzobsd/session-check.sh
+$TARGET_HOME/.xsession
+$TARGET_HOME/.xinitrc
+$TARGET_HOME/.sawfish/rc
+$TARGET_HOME/.Xresources
+$TARGET_HOME/.config/jtzobsd/session-check.sh
 ```
+
+The script must not enumerate and configure every human user. The target user provided on the command line is the sole desktop account in scope for a normal run.
 
 ### 4.2 Managed files
 
@@ -236,39 +304,68 @@ For each capability:
 
 ---
 
-## 6. User and Session Policy
+## 6. Target User and Session Policy
 
-### 6.1 Desktop users
+### 6.1 Target user requirement
 
-The script must configure sessions for:
+The script must configure sessions for exactly one non-root desktop account: the mandatory `<target_user>` CLI operand.
 
-1. Root, always.
-2. Existing human users discovered from `/etc/passwd` where:
-   - UID >= 1000, or
-   - home path is under `/home`, and
-   - shell is not `/sbin/nologin`, `/usr/sbin/nologin`, `/bin/false`, or empty.
-3. Optional created default user only when no human user exists.
+The target user must be validated before any package installation or system modification. A full apply run must fail before changing state if the target user is invalid.
 
-### 6.2 Default user creation
+A valid target user must satisfy all of the following:
 
-If no desktop-capable user exists, create:
+1. Exists in `/etc/passwd` or `getent passwd <target_user>`.
+2. UID is not 0. Root is not allowed as `<target_user>`.
+3. Home directory is absolute, non-empty, and not `/`.
+4. Home directory exists or can be created safely as that user’s home path.
+5. Login shell is not `/sbin/nologin`, `/usr/sbin/nologin`, `/bin/false`, empty, or otherwise explicitly disabled.
+6. Username passes the safe username syntax rules from Section 3.5.
 
-```text
-username: desktop
-home: /home/desktop
-primary shell: /bin/tcsh if available, else /bin/csh
-comment/gecos: jataizinho-bsd desktop user
-password: locked by default unless a safe local policy exists
+The script must not silently choose another user, scan all human users, or create a generic fallback account such as `desktop`.
+
+### 6.2 Target home handling
+
+If the target user exists but the home directory is missing:
+
+- In `--dry-run`, report the planned creation only.
+- In apply mode, create the directory if the parent is safe and writable.
+- Set ownership to `<target_user>` and the user’s primary group.
+- Set mode to `0755` or stricter.
+- Record the action in JSON.
+
+If the home directory path is unsafe, relative, `/`, owned by the wrong user and not safely correctable, or cannot be created, the script must fail before claiming autonomous desktop configuration.
+
+### 6.3 No default user creation
+
+Because the implementation is zero-interaction and must not handle passwords, it must not create a new login account as a substitute for a missing `<target_user>`.
+
+If `<target_user>` does not exist, the script must emit JSON with:
+
+```json
+{
+  "status": "failed",
+  "exit_code": 8,
+  "errors": [
+    {
+      "id": "target_user_not_found",
+      "message": "The mandatory target user does not exist."
+    }
+  ]
+}
 ```
 
-Because the script must be zero-interaction, it must not ask for or set a plaintext password. The JSON must report that the account is created but password-locked if applicable.
+### 6.4 Root session policy
 
-### 6.3 `.xsession` contract
+Root may receive minimal diagnostic files only if needed for emergency validation or local recovery. Root must not be counted as the configured desktop user, and root login through XDM must not be required for acceptance.
 
-Generated `.xsession` must:
+### 6.5 `.xsession` contract
+
+Generated `$TARGET_HOME/.xsession` must:
 
 - Be POSIX `/bin/sh` compatible even though the main script is `tcsh`, because XDM commonly executes session scripts through `/bin/sh` semantics.
 - Export a complete `PATH` including `/usr/X11R7/bin`, `/usr/pkg/bin`, `/usr/pkg/sbin`, `/usr/local/bin`, `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`.
+- Export `JTZOBSD_TARGET_USER` set to the validated target user.
+- Export `JTZOBSD_KEYBOARD_LAYOUT` set to the validated keyboard layout.
 - Load `$HOME/.Xresources` via `xrdb` when present.
 - Start a minimal set of background helpers if available:
   - `xsetroot`
@@ -278,12 +375,15 @@ Generated `.xsession` must:
 - Exec `sawfish` as final foreground window manager.
 - If `sawfish` is unavailable at runtime, fallback to `twm` only as an emergency diagnostic and report validation failure. The final configured target is still Sawfish only.
 
-Minimum `.xsession` content:
+Minimum `.xsession` content, with placeholders replaced by validated literal values:
 
 ```sh
 #!/bin/sh
 PATH=/usr/X11R7/bin:/usr/pkg/bin:/usr/pkg/sbin:/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
+JTZOBSD_TARGET_USER="__TARGET_USER__"
+JTZOBSD_KEYBOARD_LAYOUT="__KEYBOARD_LAYOUT__"
+export JTZOBSD_TARGET_USER JTZOBSD_KEYBOARD_LAYOUT
 DISPLAY=${DISPLAY:-:0}
 export DISPLAY
 [ -r "$HOME/.Xresources" ] && command -v xrdb >/dev/null 2>&1 && xrdb -merge "$HOME/.Xresources"
@@ -300,9 +400,9 @@ xmessage 'jtzobsd: no usable window manager found'
 exit 127
 ```
 
-### 6.4 Sawfish configuration
+### 6.6 Sawfish configuration
 
-Generated `$HOME/.sawfish/rc` must provide:
+Generated `$TARGET_HOME/.sawfish/rc` must provide:
 
 - Basic modifier key bindings.
 - Terminal launcher binding.
@@ -314,7 +414,19 @@ Generated `$HOME/.sawfish/rc` must provide:
 
 It must not depend on GNOME, KDE, XFCE, LXDE, systemd, dbus, or Wayland.
 
----
+### 6.7 Ownership of target-user files
+
+All generated files under `$TARGET_HOME` must be owned by `<target_user>` and the target user’s primary group. Directory and file modes:
+
+| Path | Mode |
+|---|---:|
+| `$TARGET_HOME/.xsession` | 0755 |
+| `$TARGET_HOME/.xinitrc` | 0755 |
+| `$TARGET_HOME/.sawfish` | 0700 |
+| `$TARGET_HOME/.sawfish/rc` | 0644 |
+| `$TARGET_HOME/.Xresources` | 0644 |
+| `$TARGET_HOME/.config/jtzobsd` | 0700 |
+| `$TARGET_HOME/.config/jtzobsd/session-check.sh` | 0755 |
 
 ## 7. Xorg Configuration Policy
 
@@ -358,13 +470,13 @@ Then re-test with auto-detection.
 
 ### 7.3 Input strategy
 
-Generated input config:
+Generated input config must use the mandatory validated `<keyboard_layout>` operand:
 
 ```conf
 Section "InputClass"
     Identifier "JTZOBSD keyboard defaults"
     MatchIsKeyboard "on"
-    Option "XkbLayout" "us"
+    Option "XkbLayout" "__KEYBOARD_LAYOUT__"
 EndSection
 
 Section "InputClass"
@@ -374,7 +486,7 @@ Section "InputClass"
 EndSection
 ```
 
-Keyboard layout must be configurable through an internal variable, default `us`, not through a prompt.
+`__KEYBOARD_LAYOUT__` must be replaced only after syntax validation and JSON-recorded under `config.keyboard_layout`. The script must not default to `us` when the operand is missing.
 
 ### 7.4 Xorg validation probes
 
@@ -383,8 +495,9 @@ The script must attempt these probes where possible:
 1. `command -v Xorg` or `/usr/X11R7/bin/Xorg` exists.
 2. `Xorg -version` returns 0.
 3. `xdpyinfo` exists or is installable/base available.
-4. `Xorg :99 -configdir /etc/X11/xorg.conf.d -noreset +extension GLX +extension RANDR -logfile /var/log/jtzobsd/Xorg.99.log` can start briefly in a controlled test when no active X display blocks it.
-5. If direct Xorg probe is unsafe/unavailable, perform static config validation and report `xorg_runtime_probe_skipped` with reason.
+4. Generated keyboard config contains exactly the validated `<keyboard_layout>` and no fallback/default layout.
+5. `Xorg :99 -configdir /etc/X11/xorg.conf.d -noreset +extension GLX +extension RANDR -logfile /var/log/jtzobsd/Xorg.99.log` can start briefly in a controlled test when no active X display blocks it.
+6. If direct Xorg probe is unsafe/unavailable, perform static config validation and report `xorg_runtime_probe_skipped` with reason.
 
 The script must not leave test X servers running.
 
@@ -595,11 +708,23 @@ stderr
   "schema": "jtzobsd.report.v1",
   "project": "jataizinho-bsd",
   "command": "jtzobsd",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "mode": "apply|dry_run|validate_only|help|version",
   "started_at": "ISO-8601-like local timestamp",
   "ended_at": "ISO-8601-like local timestamp",
   "duration_seconds": 0,
+  "invocation": {
+    "target_user": "string",
+    "keyboard_layout": "string",
+    "options": []
+  },
+  "config": {
+    "target_user": "string",
+    "target_home": "string",
+    "target_uid": 1000,
+    "target_gid": 1000,
+    "keyboard_layout": "string"
+  },
   "host": {
     "hostname": "string",
     "os_name": "NetBSD",
@@ -649,6 +774,14 @@ stderr
     "failed": []
   },
   "users": {
+    "target": {
+      "name": "string",
+      "uid": 1000,
+      "gid": 1000,
+      "home": "string",
+      "shell": "string",
+      "configured": true
+    },
     "configured": [],
     "created": [],
     "skipped": []
@@ -714,16 +847,21 @@ If using `sed`/`awk` for escaping, those tools are allowed as base utilities, bu
 | `root_user` | Effective UID is 0. | yes | 2 |
 | `netbsd_version` | `uname -s` is `NetBSD` and release begins with `10.1`. | yes | 2 |
 | `tcsh_version` | Running shell supports required tcsh syntax; preferred 6.24. | yes | 2 |
+| `cli_target_user_present` | Mandatory `<target_user>` operand is present and unique. | yes | 8 |
+| `cli_keyboard_layout_present` | Mandatory `<keyboard_layout>` operand is present and unique. | yes | 8 |
+| `target_user_valid` | Target user exists, is non-root, has safe home and enabled shell. | yes | 8 |
+| `keyboard_layout_valid` | Keyboard layout operand passes safe XKB token syntax. | yes | 8 |
 | `writable_etc` | `/etc` writable unless validate-only. | yes | 4 |
 | `xorg_binary_exists` | `Xorg` found in `/usr/X11R7/bin` or PATH. | yes | 5 |
 | `xdm_binary_exists` | `xdm` found. | yes | 5 |
 | `sawfish_binary_exists` | `sawfish` installed and executable. | yes | 5 |
 | `xdm_enabled_rc_conf` | `/etc/rc.conf` effectively sets `xdm=YES`. | yes | 5 |
 | `no_other_dm_enabled` | Other display managers disabled. | yes | 5 |
-| `xsession_exists` | At least root and each human user have usable `.xsession`. | yes | 5 |
+| `xsession_exists` | The target user has a usable `.xsession`. | yes | 5 |
 | `xsession_execs_sawfish` | Generated session resolves Sawfish. | yes | 5 |
 | `xdm_xsession_dispatch` | XDM dispatcher can call user `.xsession`. | yes | 5 |
 | `xorg_static_config_valid` | Generated Xorg snippets are syntactically plausible. | yes | 5 |
+| `xorg_keyboard_layout_matches` | Generated keyboard config uses the requested keyboard layout exactly. | yes | 5 |
 | `xorg_runtime_probe` | Controlled test X server can start or is explicitly skipped with reason. | warn/fail depending environment | 5 |
 | `json_valid` | Final report parses as JSON using available parser, or internal structural check passes. | yes | 6 |
 
@@ -733,8 +871,8 @@ If using `sed`/`awk` for escaping, those tools are allowed as base utilities, bu
 
 1. XDM is enabled for boot.
 2. XDM session dispatcher exists and is executable.
-3. At least one desktop-capable user has `.xsession`.
-4. `.xsession` launches Sawfish without requiring `.xinitrc`, manual `startx`, or user editing.
+3. The mandatory target user has `.xsession`.
+4. The target user’s `.xsession` launches Sawfish without requiring `.xinitrc`, manual `startx`, or user editing.
 5. Xorg binary exists and either runtime probe passes or runtime probe is skipped for a non-config reason such as active display conflict.
 6. Sawfish binary exists.
 7. Required terminal/browser/editor/file-manager capabilities are satisfied.
@@ -793,7 +931,7 @@ The final script should be organized as labeled sections using comments:
 #!/bin/tcsh -f
 # jtzobsd - jataizinho-bsd NetBSD desktop bootstrapper
 # SECTION 00: constants
-# SECTION 01: argument parsing
+# SECTION 01: argument parsing and mandatory operand validation
 # SECTION 02: logging and JSON helpers
 # SECTION 03: command detection
 # SECTION 04: OS validation
@@ -827,7 +965,56 @@ set path = ( /usr/X11R7/bin /usr/pkg/bin /usr/pkg/sbin /usr/local/bin /bin /sbin
 - Redirect noisy commands to log/stderr, not stdout.
 - Never let package-manager progress pollute stdout.
 
-### 15.3 Temporary files
+### 15.3 Mandatory operand parsing design
+
+The `tcsh` argument parser must collect options and positional operands separately. It must not treat the first non-option as optional. Pseudocode requirements:
+
+```tcsh
+set JTZ_OPERANDS = ()
+foreach arg ( $argv )
+  switch ( "$arg" )
+    case "--dry-run":
+      set JTZ_MODE = "dry_run"
+      breaksw
+    case "--validate-only":
+      set JTZ_MODE = "validate_only"
+      breaksw
+    case "--json-pretty":
+      set JTZ_JSON_PRETTY = "yes"
+      breaksw
+    case "--force":
+      set JTZ_FORCE = "yes"
+      breaksw
+    case "--no-reboot-hint":
+      set JTZ_NO_REBOOT_HINT = "yes"
+      breaksw
+    case "--help":
+      set JTZ_MODE = "help"
+      breaksw
+    case "--version":
+      set JTZ_MODE = "version"
+      breaksw
+    case "--*":
+      set JTZ_ARG_ERROR = "unknown_option"
+      breaksw
+    default:
+      set JTZ_OPERANDS = ( $JTZ_OPERANDS "$arg" )
+      breaksw
+  endsw
+end
+```
+
+After parsing:
+
+- If mode is `help` or `version`, emit JSON and exit 0 without requiring operands.
+- Otherwise require `$#JTZ_OPERANDS == 2`.
+- Assign `JTZ_TARGET_USER = "$JTZ_OPERANDS[1]"`.
+- Assign `JTZ_KEYBOARD_LAYOUT = "$JTZ_OPERANDS[2]"`.
+- Run syntax and system validation before any mutation.
+
+The final implementation may vary, but it must preserve these semantics.
+
+### 15.4 Temporary files
 
 Use:
 
@@ -955,7 +1142,7 @@ Expected:
 ### 19.2 Dry-run test
 
 ```sh
-./jtzobsd --dry-run --json-pretty > report.json
+./jtzobsd raad br --dry-run --json-pretty > report.json
 ```
 
 Validate:
@@ -970,7 +1157,7 @@ Validate:
 On NetBSD 10.1 as root:
 
 ```sh
-./jtzobsd --json-pretty > /root/jtzobsd-report.json
+./jtzobsd raad br --json-pretty > /root/jtzobsd-report.json
 ```
 
 Expected:
@@ -986,8 +1173,8 @@ Expected:
 Run twice:
 
 ```sh
-./jtzobsd > first.json
-./jtzobsd > second.json
+./jtzobsd raad br > first.json
+./jtzobsd raad br > second.json
 ```
 
 Expected second run:
@@ -1016,19 +1203,20 @@ The implementation is accepted only when all criteria below are true on a clean 
 
 1. `jtzobsd` is executable by root.
 2. `tcsh -n jtzobsd` passes.
-3. Running `jtzobsd --dry-run` modifies nothing and emits valid JSON.
-4. Running `jtzobsd` installs Sawfish and required productivity capabilities or reports exact package failures.
-5. `/etc/rc.conf` has effective `xdm=YES`.
-6. Other display managers are not enabled.
-7. XDM uses a session dispatcher that launches each user’s `.xsession`.
-8. User `.xsession` execs Sawfish with a complete PATH.
-9. Xorg config is present, minimal, and validated statically plus runtime where possible.
-10. Conservative sysctl settings are applied only for existing MIBs and persisted only after runtime success.
-11. All modified existing files have backups.
-12. Re-running the script is idempotent.
-13. stdout is valid JSON and contains every modification and validation result.
-14. `session_autonomous=true` only when XDM + Sawfish + Xorg + user session are fully configured.
-15. The machine can reboot to XDM and log into Sawfish without any manual post-step.
+3. Invocations without both mandatory operands fail with JSON `exit_code=8`, except `--help` and `--version`.
+4. Running `jtzobsd <target_user> <keyboard_layout> --dry-run` modifies nothing and emits valid JSON.
+5. Running `jtzobsd <target_user> <keyboard_layout>` installs Sawfish and required productivity capabilities or reports exact package failures.
+6. `/etc/rc.conf` has effective `xdm=YES`.
+7. Other display managers are not enabled.
+8. XDM uses a session dispatcher that launches the target user’s `.xsession`.
+9. Target user `.xsession` execs Sawfish with a complete PATH and records the requested keyboard layout environment.
+10. Xorg config is present, minimal, uses the requested keyboard layout, and is validated statically plus runtime where possible.
+11. Conservative sysctl settings are applied only for existing MIBs and persisted only after runtime success.
+12. All modified existing files have backups.
+13. Re-running the script is idempotent.
+14. stdout is valid JSON and contains every modification and validation result.
+15. `session_autonomous=true` only when XDM + Sawfish + Xorg + target-user session are fully configured.
+16. The machine can reboot to XDM and log into Sawfish without any manual post-step.
 
 ---
 
@@ -1041,8 +1229,10 @@ This skeleton is not the full implementation; it defines the required structure 
 
 set JTZ_PROJECT = "jataizinho-bsd"
 set JTZ_COMMAND = "jtzobsd"
-set JTZ_VERSION = "1.0.0"
+set JTZ_VERSION = "1.1.0"
 set JTZ_MODE = "apply"
+set JTZ_TARGET_USER = ""
+set JTZ_KEYBOARD_LAYOUT = ""
 set JTZ_EXIT = 0
 set JTZ_STATUS = "success"
 set JTZ_PID = $$
@@ -1052,7 +1242,8 @@ set JTZ_BACKUPDIR = "/var/backups/jtzobsd"
 set JTZ_LOG = "$JTZ_LOGDIR/jtzobsd.log"
 set path = ( /usr/X11R7/bin /usr/pkg/bin /usr/pkg/sbin /usr/local/bin /bin /sbin /usr/bin /usr/sbin )
 
-# Parse args with foreach.
+# Parse args with foreach; require exactly two positional operands except --help/--version.
+# Validate target user and keyboard layout before any system modification.
 # Create log dirs unless dry-run/validate-only cannot write.
 # Detect OS and root.
 # Resolve package manager.
@@ -1077,7 +1268,7 @@ set path = ( /usr/X11R7/bin /usr/pkg/bin /usr/pkg/sbin /usr/local/bin /bin /sbin
 - Network-manager-style Wi-Fi setup.
 - GPU-specific proprietary driver installation.
 - Remote desktop exposure.
-- Password or identity management beyond safe desktop-user creation when no human users exist.
+- Password or identity management, account creation, or password setting for a missing target user.
 - Kernel recompilation.
 - pkgsrc source builds as the primary path.
 
@@ -1092,13 +1283,19 @@ The final executable must include a `--help` JSON object with:
   "command": "jtzobsd",
   "project": "jataizinho-bsd",
   "usage": [
-    "jtzobsd",
-    "jtzobsd --dry-run",
-    "jtzobsd --validate-only",
-    "jtzobsd --json-pretty",
-    "jtzobsd --force"
+    "jtzobsd <target_user> <keyboard_layout>",
+    "jtzobsd <target_user> <keyboard_layout> --dry-run",
+    "jtzobsd <target_user> <keyboard_layout> --validate-only",
+    "jtzobsd <target_user> <keyboard_layout> --json-pretty",
+    "jtzobsd <target_user> <keyboard_layout> --force",
+    "jtzobsd --help",
+    "jtzobsd --version"
   ],
-  "description": "Autonomous NetBSD 10.1 Sawfish + XDM desktop setup with JSON reporting."
+  "operands": {
+    "target_user": "required existing non-root local account to configure",
+    "keyboard_layout": "required XKB layout token or comma-separated token list, for example us, br, latam, us,br"
+  },
+  "description": "Autonomous NetBSD 10.1 Sawfish + XDM desktop setup with mandatory target-user and keyboard-layout operands plus JSON reporting."
 }
 ```
 
@@ -1123,15 +1320,15 @@ A completed `jtzobsd` implementation satisfies this spec when a fresh NetBSD 10.
 
 ```sh
 chmod +x ./jtzobsd
-./jtzobsd --json-pretty > /root/jtzobsd-report.json
+./jtzobsd raad br --json-pretty > /root/jtzobsd-report.json
 reboot
 ```
 
 After reboot:
 
 1. XDM appears automatically.
-2. A configured desktop user can log in.
+2. The specified target user can log in.
 3. Sawfish starts without manual commands.
 4. Terminal, browser, editor, file manager, fonts, archive tools, and TLS/download tools are available according to package capability resolution.
 5. `/root/jtzobsd-report.json` and `/usr/local/share/jtzobsd/state/last-report.json` truthfully describe all changes and validation results.
-6. A subsequent run of `jtzobsd --validate-only` emits JSON with `status=success` and `summary.session_autonomous=true`.
+6. A subsequent run of `jtzobsd raad br --validate-only` emits JSON with `status=success` and `summary.session_autonomous=true`.
